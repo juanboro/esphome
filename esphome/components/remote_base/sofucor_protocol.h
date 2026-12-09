@@ -15,9 +15,9 @@ struct SofucorData {
 
 class SofucorProtocol : public RemoteProtocol<SofucorData> {
  public:
-  void encode(RemoteTransmitData *dst, const SofucorData &data) override;
-  optional<SofucorData> decode(RemoteReceiveData src) override;
-  void dump(const SofucorData &data) override;
+  void encode(RemoteTransmitData *dst, const SofucorData &data);
+  optional<SofucorData> decode(RemoteReceiveData src);
+  void dump(const SofucorData &data);
 };
 
 DECLARE_REMOTE_PROTOCOL(Sofucor)
