@@ -20,6 +20,7 @@
 // The client only caches a list terminated by services-done within the same
 // request; timeouts, disconnects and errors raise instead of caching.
 #include "bluetooth_connection_hub.h"
+#include "relaxed_conn_params.h"
 
 #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
 
@@ -31,7 +32,11 @@
 
 namespace esphome::bluetooth_connection {
 
-static const char *const TAG = "bluetooth_connection";
+ESPHOME_LOG_TAG(TAG, "bluetooth_connection");
+
+// Shared by every slot, as a retry can land on another one
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static RelaxedConnParams relaxed_conn_params;
 
 void BluetoothConnection::set_address(uint64_t address) {
   // Keep the proxy's pre-allocated connections-free message in step
@@ -53,6 +58,11 @@ void BluetoothConnection::initiate_connection(uint8_t address_type) {
   // No connect timeout here: the API client's own timeout or the api-gone
   // sweep drives disconnect().
   this->state_ = ClientState::CONNECTING;
+  this->forget_relaxed_ = false;
+  // Backends apply it to uncached connects only; cached ones always use MEDIUM
+  bool relaxed = relaxed_conn_params.use_relaxed(this->address_);
+  this->opened_relaxed_ = relaxed;
+  this->backend_->set_relaxed_open(relaxed);
   int err = this->backend_->connect(this->address_, address_type);
   if (err != 0) {
     ESP_LOGW(TAG, "[%d] [%s] connect failed, err=%d", this->connection_index_, this->address_str_, err);
@@ -93,6 +103,9 @@ void BluetoothConnection::reset_connection_(conn_err_t reason) {
     reason = this->pending_error_;
     this->pending_error_ = 0;
   }
+  if (this->forget_relaxed_ && !this->services_discovered_ && relaxed_conn_params.forget(this->address_))
+    this->log_mode_change_(false);
+  this->forget_relaxed_ = false;
   this->state_ = ClientState::IDLE;
   this->services_discovered_ = false;
   this->paired_ = false;
@@ -168,6 +181,27 @@ void BluetoothConnection::on_connection_state(bool connected, uint16_t mtu, int 
   ESP_LOGD(TAG, "[%d] [%s] Disconnected, reason=0x%02x, freeing slot", this->connection_index_, this->address_str_,
            error);
   this->reset_connection_(error);
+}
+
+void BluetoothConnection::on_link_open(bool established) {
+  if (this->address_ == 0 || this->connection_type_ != ConnectionType::V3_WITHOUT_CACHE)
+    return;
+  if (this->opened_relaxed_) {
+    // A link that came up only after a cancel won the race does not count
+    if (!established || this->state_ != ClientState::DISCONNECTING)
+      this->forget_relaxed_ = true;
+  } else if (established) {
+    relaxed_conn_params.fast_connected(this->address_);
+  } else if (relaxed_conn_params.fast_failed(this->address_)) {
+    this->log_mode_change_(true);
+  }
+}
+
+void BluetoothConnection::log_mode_change_(bool relaxed) {
+  ESP_LOGW(TAG, "[%d] [%s] %s, next attempt uses %s", this->connection_index_, this->address_str_,
+           relaxed ? LOG_STR_LITERAL("Link not established at FAST twice")
+                   : LOG_STR_LITERAL("MEDIUM attempt did not finish"),
+           relaxed ? LOG_STR_LITERAL("MEDIUM") : LOG_STR_LITERAL("FAST"));
 }
 
 void BluetoothConnection::on_service_discovery_done(int error) {
@@ -275,10 +309,15 @@ void BluetoothConnection::send_ack_(PendingAck kind, uint16_t handle, conn_err_t
   if (this->try_send_ack_(kind, handle, error))
     return;
   // Report a newly owed reply and a displaced one; displacing is the case
-  // that loses a reply. Re-refusing the same one stays quiet.
+  // that loses a reply. Re-refusing the same one stays quiet, and so does a
+  // fresh deferral for the handle already warned about: a congested bulk
+  // transfer re-asks the same handle every cycle and each ack would warn.
   if (!this->has_pending_ack_()) {
-    ESP_LOGW(TAG, "[%d] [%s] GATT reply for handle 0x%04X deferred, TCP buffer full", this->connection_index_,
-             this->address_str_, handle);
+    if (!this->ack_deferred_warned_ || this->pending_ack_handle_ != handle) {
+      ESP_LOGW(TAG, "[%d] [%s] GATT reply for handle 0x%04X deferred, TCP buffer full", this->connection_index_,
+               this->address_str_, handle);
+      this->ack_deferred_warned_ = true;
+    }
   } else if (this->pending_ack_handle_ != handle || this->pending_ack_ != kind) {
     ESP_LOGW(TAG, "[%d] [%s] GATT reply for handle 0x%04X dropped for handle 0x%04X", this->connection_index_,
              this->address_str_, this->pending_ack_handle_, handle);
@@ -365,8 +404,16 @@ void BluetoothConnection::on_notify_data(uint16_t handle, const uint8_t *data, u
   resp.set_data(data, len);
   if (!api_connection->send_message(resp)) {
     // Not latched, same reason as the read reply. Notify data is lossy: the
-    // peripheral will not resend it.
-    ESP_LOGW(TAG, "[%d] [%s] Failed to send notify data response", this->connection_index_, this->address_str_);
+    // peripheral will not resend it. Warn on the first drop only; a congested
+    // link drops a whole stream and one line per notify floods the log.
+    if (!this->notify_drop_warned_) {
+      ESP_LOGW(TAG, "[%d] [%s] Failed to send notify data response, handle 0x%04X", this->connection_index_,
+               this->address_str_, handle);
+      this->notify_drop_warned_ = true;
+    } else {
+      ESP_LOGV(TAG, "[%d] [%s] Failed to send notify data response, handle 0x%04X", this->connection_index_,
+               this->address_str_, handle);
+    }
   }
 }
 

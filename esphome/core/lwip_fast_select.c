@@ -1,5 +1,5 @@
 // Fast socket monitoring for ESP32 and LibreTiny (LwIP >= 2.1.3)
-// Replaces lwip_select() with direct rcvevent reads and FreeRTOS task notifications.
+// Replaces lwip_select() with direct rcvevent/sendevent reads and FreeRTOS task notifications.
 //
 // This must be a .c file (not .cpp) because:
 // 1. lwip/priv/sockets_priv.h conflicts with C++ compilation units
@@ -11,8 +11,8 @@
 // Thread safety analysis
 // ======================
 // Three threads interact with this code:
-//   1. Main loop task   — calls init, has_data, hook
-//   2. LwIP TCP/IP task — calls event_callback (reads s_original_callback; writes rcvevent
+//   1. Main loop task   — calls init, has_data, writable, hook
+//   2. LwIP TCP/IP task — calls event_callback (reads s_original_callback; writes rcvevent/sendevent
 //                         via the original callback under SYS_ARCH_PROTECT/UNPROTECT mutex)
 //   3. Background tasks — call wake_main_loop
 //
@@ -52,6 +52,10 @@
 // the slot remains allocated, and the slot remains allocated until lwip_close().
 // Any change in LwIP that allows free_socket() to be called outside lwip_close()
 // would invalidate this assumption.
+//
+// One exception: esphome_lwip_socket_writable() may read the sendevent of a socket
+// another task owns and may close. The slot is part of the static array, so the read
+// stays in bounds after close, but the value is then only a hint (see the header).
 //
 // LwIP source references for slot lifetime:
 //   sockets.c (same commit as above):
@@ -99,10 +103,10 @@
 //     ESP32-C3/C6/H2) cross-core visibility is not an issue.
 //
 //   FreeRTOS task notification value:
-//     Written by TCP/IP thread (xTaskNotifyGive in callback) and background tasks
-//     (xTaskNotifyGive in wake_main_loop). Read by main loop (ulTaskNotifyTake).
+//     Written by TCP/IP thread (esphome_main_task_notify in callback) and background tasks
+//     (esphome_main_task_notify in wake_main_loop). Read by main loop (esphome_main_task_wait).
 //     Safe: FreeRTOS notification APIs are thread-safe by design (use internal
-//     critical sections). Multiple concurrent xTaskNotifyGive calls are safe —
+//     critical sections). Multiple concurrent notify calls are safe —
 //     the notification count simply increments.
 
 // USE_LWIP_FAST_SELECT is set via -D build flag (not cg.add_define) so it is
@@ -152,6 +156,14 @@ _Static_assert(offsetof(struct lwip_sock, rcvevent) % sizeof(((struct lwip_sock 
 _Static_assert(offsetof(struct lwip_sock, rcvevent) == ESPHOME_LWIP_SOCK_RCVEVENT_OFFSET,
                "lwip_sock.rcvevent offset changed — update ESPHOME_LWIP_SOCK_RCVEVENT_OFFSET in lwip_fast_select.h");
 
+// The same checks for sendevent, read by esphome_lwip_socket_writable().
+_Static_assert(sizeof(((struct lwip_sock *) 0)->sendevent) == 2,
+               "sendevent size changed — update uint16_t cast in esphome_lwip_socket_writable() in lwip_fast_select.h");
+_Static_assert(offsetof(struct lwip_sock, sendevent) % sizeof(((struct lwip_sock *) 0)->sendevent) == 0,
+               "lwip_sock.sendevent must be naturally aligned for atomic access");
+_Static_assert(offsetof(struct lwip_sock, sendevent) == ESPHOME_LWIP_SOCK_SENDEVENT_OFFSET,
+               "lwip_sock.sendevent offset changed — update ESPHOME_LWIP_SOCK_SENDEVENT_OFFSET in lwip_fast_select.h");
+
 // Task handle is in main_task.c (esphome_main_task_handle) — shared with wake.h.
 
 // Saved original event_callback pointer — written once in first hook_socket(), read from TCP/IP task.
@@ -178,7 +190,7 @@ static void esphome_socket_event_callback(struct netconn *conn, enum netconn_evt
   // s_original_callback is always valid here: hook_socket() sets it before swapping
   // the callback pointer, so this wrapper cannot run until it's initialized.
   s_original_callback(conn, evt, len);
-  // Wake the main loop task if sleeping in ulTaskNotifyTake().
+  // Wake the main loop task if sleeping in esphome_main_task_wait().
   // Only notify on receive events to avoid spurious wakeups from send-ready events.
   // NETCONN_EVT_ERROR is deliberately omitted: LwIP signals errors via RCVPLUS
   // (rcvevent++ with a NULL pbuf or error in recvmbox), so error conditions
@@ -186,7 +198,7 @@ static void esphome_socket_event_callback(struct netconn *conn, enum netconn_evt
   if (evt == NETCONN_EVT_RCVPLUS) {
 #ifdef USE_OTA_PLATFORM_ESPHOME
     // Mark OTA pending-enable only for events on its listen socket. MUST happen
-    // before xTaskNotifyGive so the flags are visible when the main task wakes.
+    // before the main task is notified so the flags are visible when it wakes.
     if (conn == s_ota_listener_conn) {
       esphome_wake_ota_component_any_context();
     }
@@ -210,9 +222,7 @@ static inline struct lwip_sock *get_sock(int fd) {
   return sock;
 }
 
-struct lwip_sock *esphome_lwip_get_sock(int fd) {
-  return get_sock(fd);
-}
+struct lwip_sock *esphome_lwip_get_sock(int fd) { return get_sock(fd); }
 
 void esphome_lwip_hook_socket(struct lwip_sock *sock) {
   // Save original callback once — all LwIP sockets share the same static event_callback

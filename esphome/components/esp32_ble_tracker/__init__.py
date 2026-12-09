@@ -7,6 +7,10 @@ import logging
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components import ble_device_base, esp32_ble, ota
+from esphome.components.ble_device_base import (
+    CONF_CONNECTION_SCAN_WINDOW,
+    automation as ble_automation,
+)
 from esphome.components.const import CONF_ON_SCAN_END, CONF_SCAN_PARAMETERS, CONF_WINDOW
 from esphome.components.esp32 import (
     add_idf_sdkconfig_option,
@@ -14,32 +18,26 @@ from esphome.components.esp32 import (
     request_bluetooth,
     request_software_coexistence,
 )
-from esphome.components.esp32_ble import (
-    IDF_MAX_CONNECTIONS,
-    BTLoggers,
-    bt_uuid,
-    bt_uuid16_format,
-    bt_uuid32_format,
-    bt_uuid128_format,
-)
+from esphome.components.esp32_ble import IDF_MAX_CONNECTIONS, BTLoggers
+from esphome.components.wifi import DOMAIN as WIFI_DOMAIN
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ACTIVE,
+    CONF_AP,
     CONF_CONTINUOUS,
     CONF_DURATION,
     CONF_ID,
     CONF_INTERVAL,
-    CONF_MAC_ADDRESS,
-    CONF_MANUFACTURER_ID,
     CONF_MAX_CONNECTIONS,
-    CONF_ON_BLE_ADVERTISE,
-    CONF_ON_BLE_MANUFACTURER_DATA_ADVERTISE,
-    CONF_ON_BLE_SERVICE_DATA_ADVERTISE,
-    CONF_SERVICE_UUID,
     CONF_TRIGGER_ID,
 )
-from esphome.core import CORE, ID, CoroPriority, TimePeriod, coroutine_with_priority
-from esphome.cpp_generator import MockObj, TemplateArgsType
+from esphome.core import (
+    CORE,
+    CoroPriority,
+    TimePeriod,
+    core_data_accessor,
+    coroutine_with_priority,
+)
 from esphome.enum import StrEnum
 from esphome.types import ConfigType
 
@@ -66,15 +64,17 @@ class BLEFeatures(StrEnum):
 ESP32_BLE_TRACKER_REQUIRED_FEATURES_KEY = "esp32_ble_tracker_required_features"
 
 
-def _get_required_features() -> set[BLEFeatures]:
-    """Get the set of required BLE features from CORE.data."""
-    return CORE.data.setdefault(ESP32_BLE_TRACKER_REQUIRED_FEATURES_KEY, set())
+_get_required_features = core_data_accessor(
+    ESP32_BLE_TRACKER_REQUIRED_FEATURES_KEY, set[BLEFeatures]
+)
 
 
 # Slot counters sizing the tracker's StaticVector storage; one request per
 # registered listener or client.
+CLIENT_COUNT_DEFINE = "ESPHOME_ESP32_BLE_TRACKER_CLIENT_COUNT"
+SHORT_SCAN_WINDOW_DEFINE = "USE_ESP32_BLE_TRACKER_SHORT_SCAN_WINDOW"
 _request_listener_slot = cg.slot_counter("ESPHOME_ESP32_BLE_TRACKER_LISTENER_COUNT")
-_request_client_slot = cg.slot_counter("ESPHOME_ESP32_BLE_TRACKER_CLIENT_COUNT")
+_request_client_slot = cg.slot_counter(CLIENT_COUNT_DEFINE)
 
 
 def register_ble_features(features: set[BLEFeatures]) -> None:
@@ -95,31 +95,11 @@ ESP32BLETracker = esp32_ble_tracker_ns.class_(
 )
 ESPBTClient = esp32_ble_tracker_ns.class_("ESPBTClient")
 ESPBTDeviceListener = esp32_ble_tracker_ns.class_("ESPBTDeviceListener")
-ESPBTDevice = esp32_ble_tracker_ns.class_("ESPBTDevice")
-ESPBTDeviceConstRef = ESPBTDevice.operator("ref").operator("const")
-adv_data_t = cg.std_vector.template(cg.uint8)
-adv_data_t_const_ref = adv_data_t.operator("ref").operator("const")
 # Triggers
-ESPBTAdvertiseTrigger = esp32_ble_tracker_ns.class_(
-    "ESPBTAdvertiseTrigger", automation.Trigger.template(ESPBTDeviceConstRef)
-)
-BLEServiceDataAdvertiseTrigger = esp32_ble_tracker_ns.class_(
-    "BLEServiceDataAdvertiseTrigger", automation.Trigger.template(adv_data_t_const_ref)
-)
-BLEManufacturerDataAdvertiseTrigger = esp32_ble_tracker_ns.class_(
-    "BLEManufacturerDataAdvertiseTrigger",
-    automation.Trigger.template(adv_data_t_const_ref),
-)
 BLEEndOfScanTrigger = esp32_ble_tracker_ns.class_(
     "BLEEndOfScanTrigger", automation.Trigger.template()
 )
 # Actions
-ESP32BLEStartScanAction = esp32_ble_tracker_ns.class_(
-    "ESP32BLEStartScanAction", automation.Action
-)
-ESP32BLEStopScanAction = esp32_ble_tracker_ns.class_(
-    "ESP32BLEStopScanAction", automation.Action
-)
 
 
 def validate_max_connections_deprecated(config: ConfigType) -> ConfigType:
@@ -138,8 +118,17 @@ def validate_max_connections_deprecated(config: ConfigType) -> ConfigType:
 # listens 9.4 % of the time and misses most advertisements when wifi shares
 # the radio. Espressif recommends setting the window equal to the interval in
 # that case: the coexistence arbiter still shares the radio with wifi, and
-# BLE uses the airtime wifi does not claim.
+# BLE uses the airtime wifi does not claim. Full duty leaves the AP no airtime
+# for joins though, so while the AP runs the tracker drops back to the short
+# window (esphome/esphome#22534).
 IDF_SCAN_WINDOW_FIX_VERSION = cv.Version(5, 5, 5)
+
+# Above this the scanner holds the shared radio long enough that wifi drops
+# packets and connections on some access points (others cope fine, which is
+# why this is a warning and not an error); old proxy configs with 1100 ms
+# windows are a recurring cause of instability (esphome/esphome#18655). Only
+# wifi shares the radio; long windows are fine on ethernet builds.
+MAX_RECOMMENDED_WIFI_SCAN_WINDOW = TimePeriod(milliseconds=600)
 
 
 @dataclass
@@ -147,12 +136,10 @@ class TrackerData:
     """Per-run validation state, namespaced under DOMAIN in CORE.data."""
 
     scan_window_defaulted: bool = False
+    connection_window_injected: bool = False
 
 
-def _get_data() -> TrackerData:
-    if DOMAIN not in CORE.data:
-        CORE.data[DOMAIN] = TrackerData()
-    return CORE.data[DOMAIN]
+_get_data = core_data_accessor(DOMAIN, TrackerData)
 
 
 def _scan_window_default() -> TimePeriod:
@@ -174,18 +161,76 @@ def _raise_defaulted_scan_window(config: ConfigType) -> ConfigType:
     present iff wifi is configured and not disabled by the user) and the IDF
     honors the window strictly (>= 5.5.5); without the arbiter a full-duty
     scan would starve wifi outright, and a user-set window is never touched.
+    The raise also arms the short window used while a GATT connection or the
+    wifi AP is active.
     Raising to the interval cannot invalidate the already-validated
-    parameters, so no re-validation is needed.
+    parameters, so no re-validation is needed. The connection window is
+    checked against the window here, after the raise.
     """
+    params = config[CONF_SCAN_PARAMETERS]
     if (
         _get_data().scan_window_defaulted
         and config.get(CONF_SOFTWARE_COEXISTENCE)
         and idf_version() >= IDF_SCAN_WINDOW_FIX_VERSION
     ):
-        params = config[CONF_SCAN_PARAMETERS]
         # Copy so the config dump shows a plain value instead of a YAML
         # anchor/alias pair pointing at the interval.
         params[CONF_WINDOW] = copy.copy(params[CONF_INTERVAL])
+        # Arm the connection and AP fallback unless the user set one. Injected
+        # after validation; safe because it equals the validated window default.
+        if CONF_CONNECTION_SCAN_WINDOW not in params:
+            params[CONF_CONNECTION_SCAN_WINDOW] = cv.positive_time_period(
+                ble_device_base.DEFAULT_SCAN_WINDOW
+            )
+            _get_data().connection_window_injected = True
+    if (
+        connection_window := params.get(CONF_CONNECTION_SCAN_WINDOW)
+    ) is not None and connection_window > params[CONF_WINDOW]:
+        # A larger value would widen the scan during connections.
+        raise cv.Invalid(
+            f"{CONF_CONNECTION_SCAN_WINDOW} ({connection_window}) needs to be "
+            f"smaller than the scan window ({params[CONF_WINDOW]})",
+            path=[CONF_SCAN_PARAMETERS, CONF_CONNECTION_SCAN_WINDOW],
+        )
+    return config
+
+
+def _warn_long_scan_window_with_wifi(config: ConfigType) -> ConfigType:
+    """Warn when the scan window is long enough to starve wifi.
+
+    Runs after _raise_defaulted_scan_window so it sees the final window.
+    software_coexistence is only present when wifi is configured, so ethernet
+    builds never warn: BLE has the radio to itself there. Presence is what
+    matters, not the value; with the arbiter disabled a long window starves
+    wifi outright.
+    """
+    params = config[CONF_SCAN_PARAMETERS]
+    window = params[CONF_WINDOW]
+    if CONF_SOFTWARE_COEXISTENCE not in config:
+        return config
+    if window <= MAX_RECOMMENDED_WIFI_SCAN_WINDOW:
+        return config
+    if _get_data().scan_window_defaulted:
+        # The window was raised to match the interval, so point at the key the
+        # user actually set.
+        _LOGGER.warning(
+            "BLE scan interval of %s sets the scan window to the same value, "
+            "which starves wifi on the same radio and can cause wifi disconnects "
+            "depending on the access point; keep the interval at or below %s "
+            "(for example interval: 320ms). Long windows are only a problem with "
+            "wifi, they are fine on ethernet",
+            params[CONF_INTERVAL],
+            MAX_RECOMMENDED_WIFI_SCAN_WINDOW,
+        )
+        return config
+    _LOGGER.warning(
+        "BLE scan window of %s with wifi on the same radio starves wifi and "
+        "can cause wifi disconnects depending on the access point; keep the "
+        "window at or below %s (for example interval: 320ms, window: 300ms). "
+        "Long windows are only a problem with wifi, they are fine on ethernet",
+        window,
+        MAX_RECOMMENDED_WIFI_SCAN_WINDOW,
+    )
     return config
 
 
@@ -194,7 +239,7 @@ def _raise_defaulted_scan_window(config: ConfigType) -> ConfigType:
 # window/interval pairs that collapse to the same 0.625 ms unit count.
 # The window default is conditional (see _scan_window_default above).
 SCAN_PARAMETERS_SCHEMA = ble_device_base.scan_parameters_schema(
-    "320ms", window_default=_scan_window_default
+    "320ms", window_default=_scan_window_default, connection_window=True
 )
 
 # Codegen helpers are owned by ble_device_base; kept under the historical names
@@ -202,6 +247,10 @@ SCAN_PARAMETERS_SCHEMA = ble_device_base.scan_parameters_schema(
 as_hex = ble_device_base.as_hex
 as_hex_array = ble_device_base.as_hex_array
 as_reversed_hex_array = ble_device_base.as_reversed_hex_array
+bt_uuid = ble_device_base.bt_uuid
+bt_uuid16_format = ble_device_base.BT_UUID16_FORMAT
+bt_uuid32_format = ble_device_base.BT_UUID32_FORMAT
+bt_uuid128_format = ble_device_base.BT_UUID128_FORMAT
 
 
 CONFIG_SCHEMA = cv.All(
@@ -213,36 +262,7 @@ CONFIG_SCHEMA = cv.All(
                 cv.positive_int, cv.Range(min=0, max=IDF_MAX_CONNECTIONS)
             ),
             cv.Optional(CONF_SCAN_PARAMETERS, default={}): SCAN_PARAMETERS_SCHEMA,
-            cv.Optional(CONF_ON_BLE_ADVERTISE): automation.validate_automation(
-                {
-                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
-                        ESPBTAdvertiseTrigger
-                    ),
-                    cv.Optional(CONF_MAC_ADDRESS): cv.ensure_list(cv.mac_address),
-                }
-            ),
-            cv.Optional(
-                CONF_ON_BLE_SERVICE_DATA_ADVERTISE
-            ): automation.validate_automation(
-                {
-                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
-                        BLEServiceDataAdvertiseTrigger
-                    ),
-                    cv.Optional(CONF_MAC_ADDRESS): cv.mac_address,
-                    cv.Required(CONF_SERVICE_UUID): bt_uuid,
-                }
-            ),
-            cv.Optional(
-                CONF_ON_BLE_MANUFACTURER_DATA_ADVERTISE
-            ): automation.validate_automation(
-                {
-                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
-                        BLEManufacturerDataAdvertiseTrigger
-                    ),
-                    cv.Optional(CONF_MAC_ADDRESS): cv.mac_address,
-                    cv.Required(CONF_MANUFACTURER_ID): bt_uuid,
-                }
-            ),
+            **ble_automation.ADVERTISE_TRIGGERS_SCHEMA,
             cv.Optional(CONF_ON_SCAN_END): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(BLEEndOfScanTrigger)}
             ),
@@ -251,6 +271,7 @@ CONFIG_SCHEMA = cv.All(
     ).extend(cv.COMPONENT_SCHEMA),
     validate_max_connections_deprecated,
     _raise_defaulted_scan_window,
+    _warn_long_scan_window_with_wifi,
 )
 
 
@@ -288,50 +309,31 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_scan_duration(params[CONF_DURATION]))
     cg.add(var.set_scan_interval(ble_device_base.to_ble_units(params[CONF_INTERVAL])))
     cg.add(var.set_scan_window(ble_device_base.to_ble_units(params[CONF_WINDOW])))
+    if (connection_window := params.get(CONF_CONNECTION_SCAN_WINDOW)) is not None:
+        # Emitted at FINAL, once the client count is known: a build with
+        # neither clients nor a wifi AP compiles the short-window path out.
+        window_units = ble_device_base.to_ble_units(connection_window)
+
+        @coroutine_with_priority(CoroPriority.FINAL)
+        async def _emit_connection_scan_window() -> None:
+            has_ap = CONF_AP in CORE.config.get(WIFI_DOMAIN, {})
+            if cg.get_slot_count(CLIENT_COUNT_DEFINE) or has_ap:
+                cg.add_define(SHORT_SCAN_WINDOW_DEFINE)
+                cg.add(var.set_connection_scan_window(window_units))
+            elif not _get_data().connection_window_injected:
+                # Warn only for a user-set value; the injected default drops silently.
+                _LOGGER.warning(
+                    "'%s' has no effect because this build has no BLE client "
+                    "components (for example bluetooth_proxy with active "
+                    "connections, or ble_client) and no wifi access point",
+                    CONF_CONNECTION_SCAN_WINDOW,
+                )
+
+        CORE.add_job(_emit_connection_scan_window)
     cg.add(var.set_scan_active(params[CONF_ACTIVE]))
     cg.add(var.set_scan_continuous(params[CONF_CONTINUOUS]))
 
-    # Register ESP_BT_DEVICE feature if any of the automation triggers are used
-    if (
-        config.get(CONF_ON_BLE_ADVERTISE)
-        or config.get(CONF_ON_BLE_SERVICE_DATA_ADVERTISE)
-        or config.get(CONF_ON_BLE_MANUFACTURER_DATA_ADVERTISE)
-    ):
-        register_ble_features({BLEFeatures.ESP_BT_DEVICE})
-
-    for conf in config.get(CONF_ON_BLE_ADVERTISE, []):
-        _request_listener_slot()
-        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
-        if CONF_MAC_ADDRESS in conf:
-            addr_list = [it.as_hex for it in conf[CONF_MAC_ADDRESS]]
-            cg.add(trigger.set_addresses(addr_list))
-        await automation.build_automation(trigger, [(ESPBTDeviceConstRef, "x")], conf)
-    for conf in config.get(CONF_ON_BLE_SERVICE_DATA_ADVERTISE, []):
-        _request_listener_slot()
-        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
-        if len(conf[CONF_SERVICE_UUID]) == len(bt_uuid16_format):
-            cg.add(trigger.set_service_uuid16(as_hex(conf[CONF_SERVICE_UUID])))
-        elif len(conf[CONF_SERVICE_UUID]) == len(bt_uuid32_format):
-            cg.add(trigger.set_service_uuid32(as_hex(conf[CONF_SERVICE_UUID])))
-        elif len(conf[CONF_SERVICE_UUID]) == len(bt_uuid128_format):
-            uuid128 = as_reversed_hex_array(conf[CONF_SERVICE_UUID])
-            cg.add(trigger.set_service_uuid128(uuid128))
-        if CONF_MAC_ADDRESS in conf:
-            cg.add(trigger.set_address(conf[CONF_MAC_ADDRESS].as_hex))
-        await automation.build_automation(trigger, [(adv_data_t_const_ref, "x")], conf)
-    for conf in config.get(CONF_ON_BLE_MANUFACTURER_DATA_ADVERTISE, []):
-        _request_listener_slot()
-        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
-        if len(conf[CONF_MANUFACTURER_ID]) == len(bt_uuid16_format):
-            cg.add(trigger.set_manufacturer_uuid16(as_hex(conf[CONF_MANUFACTURER_ID])))
-        elif len(conf[CONF_MANUFACTURER_ID]) == len(bt_uuid32_format):
-            cg.add(trigger.set_manufacturer_uuid32(as_hex(conf[CONF_MANUFACTURER_ID])))
-        elif len(conf[CONF_MANUFACTURER_ID]) == len(bt_uuid128_format):
-            uuid128 = as_reversed_hex_array(conf[CONF_MANUFACTURER_ID])
-            cg.add(trigger.set_manufacturer_uuid128(uuid128))
-        if CONF_MAC_ADDRESS in conf:
-            cg.add(trigger.set_address(conf[CONF_MAC_ADDRESS].as_hex))
-        await automation.build_automation(trigger, [(adv_data_t_const_ref, "x")], conf)
+    await ble_automation.advertise_triggers_to_code(config, var)
     for conf in config.get(CONF_ON_SCAN_END, []):
         _request_listener_slot()
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
@@ -357,6 +359,23 @@ async def to_code(config: ConfigType) -> None:
         cg.add_define("USE_ESP32_BLE_SOFTWARE_COEXISTENCE")
 
 
+# First tagged release per series with espressif/esp-idf@82e71c1767 (see bluedroid_stubs.cpp).
+# A series without an entry keeps the guard until a fixed release is tagged; the guard is
+# harmless on fixed sources. The 5.4, 5.5 and 6.1 branches carry the fix but have no tag yet.
+DIRECT_CONN_FIX_VERSIONS = {
+    (6, 0): cv.Version(6, 0, 3),
+}
+DIRECT_CONN_FIX_ALL_FROM = cv.Version(6, 2, 0)
+
+
+def _needs_direct_conn_guard() -> bool:
+    ver = idf_version()
+    if ver >= DIRECT_CONN_FIX_ALL_FROM:
+        return False
+    fixed = DIRECT_CONN_FIX_VERSIONS.get((ver.major, ver.minor))
+    return fixed is None or ver < fixed
+
+
 # This needs to be run as a job with very low priority so that all components have
 # chance to call register_ble_tracker and register_client before the list is checked
 # and added to the global defines list.
@@ -373,6 +392,11 @@ async def _add_ble_features() -> None:
     if BLEFeatures.ESP_BT_DEVICE in required_features:
         cg.add_define("USE_ESP32_BLE_DEVICE")
         cg.add_define("USE_ESP32_BLE_UUID")
+    if cg.get_slot_count(CLIENT_COUNT_DEFINE) and _needs_direct_conn_guard():
+        # --undefined keeps the wrapper, libsrc.a is scanned before the IDF libraries
+        cg.add_define("USE_ESP32_BLE_TRACKER_DIRECT_CONN_GUARD")
+        cg.add_build_flag("-Wl,--wrap=l2cble_init_direct_conn")
+        cg.add_build_flag("-Wl,--undefined=__wrap_l2cble_init_direct_conn")
 
 
 ESP32_BLE_START_SCAN_ACTION_SCHEMA = cv.Schema(
@@ -383,23 +407,12 @@ ESP32_BLE_START_SCAN_ACTION_SCHEMA = cv.Schema(
 )
 
 
-@automation.register_action(
+automation.register_apply_action(
     "esp32_ble_tracker.start_scan",
-    ESP32BLEStartScanAction,
     ESP32_BLE_START_SCAN_ACTION_SCHEMA,
-    synchronous=True,
+    automation.ApplyField(CONF_CONTINUOUS, "set_scan_continuous", cg.bool_),
+    automation.ApplyCall("start_scan_if_idle()"),
 )
-async def esp32_ble_tracker_start_scan_action_to_code(
-    config: ConfigType,
-    action_id: ID,
-    template_arg: cg.TemplateArguments,
-    args: TemplateArgsType,
-) -> MockObj:
-    paren = await cg.get_variable(config[CONF_ID])
-    var = cg.new_Pvariable(action_id, template_arg, paren)
-    template_ = await cg.templatable(config[CONF_CONTINUOUS], args, cg.bool_)
-    cg.add(var.set_continuous(template_))
-    return var
 
 
 ESP32_BLE_STOP_SCAN_ACTION_SCHEMA = automation.maybe_simple_id(
@@ -411,21 +424,11 @@ ESP32_BLE_STOP_SCAN_ACTION_SCHEMA = automation.maybe_simple_id(
 )
 
 
-@automation.register_action(
+automation.register_apply_action(
     "esp32_ble_tracker.stop_scan",
-    ESP32BLEStopScanAction,
     ESP32_BLE_STOP_SCAN_ACTION_SCHEMA,
-    synchronous=True,
+    automation.ApplyCall("stop_scan()"),
 )
-async def esp32_ble_tracker_stop_scan_action_to_code(
-    config: ConfigType,
-    action_id: ID,
-    template_arg: cg.TemplateArguments,
-    args: TemplateArgsType,
-) -> MockObj:
-    var = cg.new_Pvariable(action_id, template_arg)
-    await cg.register_parented(var, config[CONF_ID])
-    return var
 
 
 async def register_ble_device(

@@ -7,11 +7,6 @@
 #ifdef USE_ESP8266
 #include <pgmspace.h>
 #endif
-#ifdef USE_ESP32
-#include <esp_chip_info.h>
-#include <esp_ota_ops.h>
-#include <esp_bootloader_desc.h>
-#endif
 #include "esphome/core/version.h"
 #include "esphome/core/hal.h"
 #include <algorithm>
@@ -20,10 +15,13 @@
 #ifdef USE_STATUS_LED
 #include "esphome/components/status_led/status_led.h"
 #endif
+#ifdef USE_ESP32_TASK_WDT
+#include "esp_task_wdt.h"
+#endif
 
 namespace esphome {
 
-static const char *const TAG = "app";
+ESPHOME_LOG_TAG(TAG, "app");
 
 // Delay after setup() finishes before trimming the scheduler freelist of its post-boot peak.
 // 10 s is well past the bulk of post-setup async work (Wi-Fi/MQTT connects, first-read latency).
@@ -124,14 +122,7 @@ void Application::setup() {
   clear_setup_priority_overrides();
 #endif
 
-#if defined(USE_ESP32) || defined(USE_LIBRETINY)
-  // Save main loop task handle for wake_loop_*() / fast select FreeRTOS notifications.
-  esphome_main_task_handle = xTaskGetCurrentTaskHandle();
-#endif
-#ifdef USE_HOST
-  // Set up wake socket for waking main loop from tasks (host platform select() loop).
   wake_setup();
-#endif
 
   // Ensure all active looping components are in LOOP state.
   // Components after the last blocking component only got one call() during setup
@@ -146,70 +137,40 @@ void Application::setup() {
 
 void Application::process_dump_config_() {
   if (this->dump_config_at_ == 0) {
-    char build_time_str[Application::BUILD_TIME_STR_SIZE];
-    this->get_build_time_string(build_time_str);
-    ESP_LOGI(TAG, "ESPHome version " ESPHOME_VERSION " compiled on %s", build_time_str);
+    // %s reads flash on ESP8266, so the build time needs no RAM copy
+    ESP_LOGI(TAG, "ESPHome version " ESPHOME_VERSION " compiled on %s", ESPHOME_BUILD_TIME_STR);
 #ifdef ESPHOME_PROJECT_NAME
     ESP_LOGI(TAG, "Project " ESPHOME_PROJECT_NAME " version " ESPHOME_PROJECT_VERSION);
 #endif
 #ifdef USE_ESP32
-    esp_chip_info_t chip_info;
-    esp_chip_info(&chip_info);
-    ESP_LOGI(TAG, "ESP32 Chip: %s rev%d.%d, %d core(s)", ESPHOME_VARIANT, chip_info.revision / 100,
-             chip_info.revision % 100, chip_info.cores);
-#if defined(USE_ESP32_VARIANT_ESP32) && (!defined(USE_ESP32_MIN_CHIP_REVISION_SET) || !defined(USE_ESP32_SRAM1_AS_IRAM))
-    static const char *const ESP32_ADVANCED_PATH = "under esp32 > framework > advanced";
+    esp32::log_boot_hints();
 #endif
-#if defined(USE_ESP32_VARIANT_ESP32) && !defined(USE_ESP32_MIN_CHIP_REVISION_SET)
-    {
-      // Suggest optimization for chips that don't need the PSRAM cache workaround
-      if (chip_info.revision >= 300) {
-#ifdef USE_PSRAM
-        ESP_LOGW(TAG, "Chip rev >= 3.0 detected. Set minimum_chip_revision: \"%d.%d\" %s to save ~10KB IRAM",
-                 chip_info.revision / 100, chip_info.revision % 100, ESP32_ADVANCED_PATH);
-#else
-        ESP_LOGW(TAG, "Chip rev >= 3.0 detected. Set minimum_chip_revision: \"%d.%d\" %s to reduce binary size",
-                 chip_info.revision / 100, chip_info.revision % 100, ESP32_ADVANCED_PATH);
-#endif
-      }
-    }
-#endif
-    {
-      // esp_bootloader_desc_t is available in ESP-IDF >= 5.2; if readable the bootloader is modern.
-      //
-      // Design decision: We intentionally do NOT mention sram1_as_iram when the bootloader is too old.
-      // Enabling sram1_as_iram with an old bootloader causes a hard brick (device fails to boot,
-      // requires USB reflash to recover). Users don't always read warnings carefully, so we only
-      // suggest the option once we've confirmed the bootloader can handle it. In practice this
-      // means a user with an old bootloader may need to flash twice: once via USB to update the
-      // bootloader (they'll see the suggestion on next boot), then OTA with sram1_as_iram: true.
-      // Two flashes is a better outcome than a bricked device.
-      esp_bootloader_desc_t boot_desc;
-      if (esp_ota_get_bootloader_description(nullptr, &boot_desc) != ESP_OK) {
-#ifdef USE_ESP32_VARIANT_ESP32
-        ESP_LOGW(TAG, "Bootloader too old for OTA rollback and SRAM1 as IRAM (+40KB). "
-                      "Flash via USB once to update the bootloader");
-#else
-        ESP_LOGW(TAG, "Bootloader too old for OTA rollback. Flash via USB once to update the bootloader");
-#endif
-      }
-#if defined(USE_ESP32_VARIANT_ESP32) && !defined(USE_ESP32_SRAM1_AS_IRAM)
-      else {
-        ESP_LOGW(TAG, "Bootloader supports SRAM1 as IRAM (+40KB). Set sram1_as_iram: true %s", ESP32_ADVANCED_PATH);
-      }
-#endif
-    }
-#endif  // USE_ESP32
   }
 
   this->components_[this->dump_config_at_]->call_dump_config_();
   this->dump_config_at_++;
 }
 
+#if !defined(USE_ESP32) || defined(USE_ESP32_TASK_WDT) || defined(USE_STATUS_LED)
 void Application::feed_wdt() {
   // Cold entry: callers without a millis() timestamp in hand. Fetches the
   // time and defers to the hot path.
   this->feed_wdt_with_time(MillisInternal::get());
+}
+#endif
+
+void Application::feed_wdt_if_watched() {
+#ifdef USE_ESP32_TASK_WDT
+  if (esp_task_wdt_status(nullptr) != ESP_OK)
+    return;
+#elif defined(USE_ESP32) && defined(USE_STATUS_LED)
+  // No watchdog, but the loop task keeps the status LED blinking through a long blocking call
+  if (xTaskGetCurrentTaskHandle() != esphome_main_task_handle)
+    return;
+#elif defined(USE_ESP32)
+  return;
+#endif
+  this->feed_wdt();
 }
 
 void HOT Application::feed_wdt_slow_(uint32_t time) {
@@ -265,14 +226,20 @@ void Application::reboot() {
   for (auto &component : std::ranges::reverse_view(this->components_)) {
     component->on_shutdown();
   }
+  // No teardown on a forced reboot, but still power hardware down (Wi-Fi leaves the AP)
+  this->run_powerdown_hooks();
   arch_restart();
 }
 void Application::safe_reboot() {
   ESP_LOGI(TAG, "Rebooting safely");
-  run_safe_shutdown_hooks();
-  teardown_components(TEARDOWN_TIMEOUT_REBOOT_MS);
-  run_powerdown_hooks();
+  this->safe_shutdown(TEARDOWN_TIMEOUT_REBOOT_MS);
   arch_restart();
+}
+
+void Application::safe_shutdown(uint32_t timeout_ms) {
+  this->run_safe_shutdown_hooks();
+  this->teardown_components(timeout_ms);
+  this->run_powerdown_hooks();
 }
 
 void Application::run_safe_shutdown_hooks() {
@@ -383,10 +350,13 @@ void Application::teardown_components(uint32_t timeout_ms) {
   }
 }
 
-void Application::add_looping_components_by_state_(bool match_loop_done) {
+void Application::add_looping_components_by_state_(bool inactive) {
   for (auto *obj : this->components_) {
-    if (obj->has_overridden_loop() &&
-        ((obj->get_component_state() & COMPONENT_STATE_MASK) == COMPONENT_STATE_LOOP_DONE) == match_loop_done) {
+    if (!obj->has_overridden_loop()) {
+      continue;
+    }
+    const uint8_t state = obj->get_component_state() & COMPONENT_STATE_MASK;
+    if ((state == COMPONENT_STATE_LOOP_DONE || state == COMPONENT_STATE_FAILED) == inactive) {
       this->looping_components_.push_back(obj);
     }
   }
@@ -529,7 +499,7 @@ void Application::get_comment_string(std::span<char, ESPHOME_COMMENT_SIZE_MAX> b
 
 uint32_t Application::get_config_hash() { return ESPHOME_CONFIG_HASH; }
 
-uint32_t Application::get_config_version_hash() { return fnv1a_hash_extend(ESPHOME_CONFIG_HASH, ESPHOME_VERSION); }
+uint32_t Application::get_config_version_hash() { return ESPHOME_CONFIG_VERSION_HASH; }
 
 time_t Application::get_build_time() { return ESPHOME_BUILD_TIME; }
 

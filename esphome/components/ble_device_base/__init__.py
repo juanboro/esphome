@@ -24,8 +24,9 @@ AES-CCM decryption for encrypted advertisements is provided portably in
 ble_aes_ccm.h.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 import re
+from typing import Any
 
 import esphome.codegen as cg
 from esphome.components.const import CONF_WINDOW
@@ -34,6 +35,7 @@ from esphome.const import (
     CONF_ACTIVE,
     CONF_CONTINUOUS,
     CONF_DURATION,
+    CONF_ID,
     CONF_INTERVAL,
     KEY_TARGET_PLATFORM,
 )
@@ -41,8 +43,12 @@ from esphome.core import CORE, ID, KEY_CORE, TimePeriod
 from esphome.types import ConfigType
 
 CODEOWNERS = ["@Bl00d-B0b"]
+DOMAIN = "ble_device_base"
 
 CONF_BLE_HUB_ID = "ble_hub_id"
+
+# A six digit pairing passkey
+validate_passkey = cv.int_range(min=0, max=999999)
 
 # Number of parsed-advertisement listeners registered in this build; read via
 # cg.get_slot_count() by esp32_ble_tracker's feature coupling.
@@ -181,6 +187,18 @@ async def register_ble_device(var: cg.MockObj, config: ConfigType) -> cg.MockObj
     return var
 
 
+def new_ble_device_component(
+    config: ConfigType, *args: Any
+) -> Coroutine[Any, Any, cg.MockObj]:
+    """Construct, register and attach to the BLE hub; args go to the constructor."""
+    return cg.new_bus_component(register_ble_device, config, *args)
+
+
+async def new_ble_device(config: ConfigType, *args: Any) -> cg.MockObj:
+    """Construct a listener that is not a Component and attach it to the BLE hub."""
+    return await register_ble_device(cg.new_Pvariable(config[CONF_ID], *args), config)
+
+
 # ---- shared validation / codegen helpers (platform-neutral) ----
 
 
@@ -206,32 +224,36 @@ def validate_scan_parameters(config: ConfigType) -> ConfigType:
     interval = config[CONF_INTERVAL]
     window = config[CONF_WINDOW]
 
-    if window > interval:
-        raise cv.Invalid(
-            f"Scan window ({window}) needs to be smaller than scan interval ({interval})"
-        )
+    # Labels are reused in every error below; the optional one names its key.
+    windows = [("Scan window", window)]
+    if (connection_window := config.get(CONF_CONNECTION_SCAN_WINDOW)) is not None:
+        windows.append((CONF_CONNECTION_SCAN_WINDOW, connection_window))
+
+    for name, value in windows:
+        if value > interval:
+            raise cv.Invalid(
+                f"{name} ({value}) needs to be smaller than scan interval ({interval})"
+            )
 
     # BLE scan interval/window are programmed in 0.625 ms units as a 16-bit value; the
     # controller only accepts 2.5 ms .. 10240 ms (0x0004 .. 0x4000). Reject out-of-range
     # values here instead of letting the unit conversion silently overflow.
-    for name, value in (("interval", interval), ("window", window)):
+    for name, value in (("Scan interval", interval), *windows):
         if value.total_microseconds < 2500 or value.total_microseconds > 10_240_000:
-            raise cv.Invalid(
-                f"Scan {name} ({value}) must be between 2.5 ms and 10240 ms"
-            )
+            raise cv.Invalid(f"{name} ({value}) must be between 2.5 ms and 10240 ms")
 
     # Validate what actually reaches the controller: both values are truncated to
     # whole 0.625 ms units, so a window/interval pair that differs by less than one
     # unit collapses to the same value — silently programming a 100 % duty cycle
     # (radio permanently on) from a config that asked for less.
     interval_units = to_ble_units(interval)
-    window_units = to_ble_units(window)
-    if window_units == interval_units and window < interval:
-        raise cv.Invalid(
-            f"Scan window ({window}) and interval ({interval}) both truncate to "
-            f"{interval_units} x 0.625 ms, which the controller scans at a 100 % duty "
-            f"cycle. Separate them by at least 0.625 ms."
-        )
+    for name, value in windows:
+        if to_ble_units(value) == interval_units and value < interval:
+            raise cv.Invalid(
+                f"{name} ({value}) and interval ({interval}) both truncate to "
+                f"{interval_units} x 0.625 ms, which the controller scans at a 100 % duty "
+                f"cycle. Separate them by at least 0.625 ms."
+            )
 
     if interval.total_microseconds * 3 > duration.total_microseconds:
         raise cv.Invalid(
@@ -247,11 +269,14 @@ def validate_scan_parameters(config: ConfigType) -> ConfigType:
 # their own; also the fallback for esp32's conditional default.
 DEFAULT_SCAN_WINDOW = "30ms"
 
+CONF_CONNECTION_SCAN_WINDOW = "connection_scan_window"
+
 
 def scan_parameters_schema(
     interval_default: str,
     *,
     window_default: str | Callable[[], TimePeriod] = DEFAULT_SCAN_WINDOW,
+    connection_window: bool = False,
 ) -> cv.All:
     """Build the scan_parameters value schema shared by all BLE trackers.
 
@@ -263,7 +288,9 @@ def scan_parameters_schema(
     can adjust it once sibling keys are resolved). The `active` option
     (default on) is unconditional: active scanning is part of the tracker
     contract — every current proxy client assumes it, so a passive-only
-    tracker must not share this schema.
+    tracker must not share this schema. connection_window opts in to the
+    `connection_scan_window` option for trackers that can fall back to a
+    smaller window while a GATT connection is active.
     """
     schema = {
         cv.Optional(CONF_DURATION, default="5min"): cv.positive_time_period_seconds,
@@ -272,6 +299,8 @@ def scan_parameters_schema(
         cv.Optional(CONF_CONTINUOUS, default=True): cv.boolean,
         cv.Optional(CONF_ACTIVE, default=True): cv.boolean,
     }
+    if connection_window:
+        schema[cv.Optional(CONF_CONNECTION_SCAN_WINDOW)] = cv.positive_time_period
     return cv.All(cv.Schema(schema), validate_scan_parameters)
 
 
@@ -315,13 +344,17 @@ def as_hex(value: str) -> cg.RawExpression:
     return cg.RawExpression(f"0x{value}ULL")
 
 
-def _hex_array_expression(value: str, reverse: bool) -> cg.RawExpression:
+def _hex_bytes(value: str, reverse: bool) -> list[str]:
+    """Bytes of a hex UUID string as C++ literals; `reverse` gives BLE wire order."""
     value = value.replace("-", "")
-    cpp_array = [
-        f"0x{part}" for part in [value[i : i + 2] for i in range(0, len(value), 2)]
-    ]
+    cpp_array = [f"0x{value[i : i + 2]}" for i in range(0, len(value), 2)]
     if reverse:
         cpp_array.reverse()
+    return cpp_array
+
+
+def _hex_array_expression(value: str, reverse: bool) -> cg.RawExpression:
+    cpp_array = _hex_bytes(value, reverse)
     return cg.RawExpression(f"(uint8_t*)(const uint8_t[16]){{{','.join(cpp_array)}}}")
 
 
@@ -331,6 +364,19 @@ def as_hex_array(value: str) -> cg.RawExpression:
 
 def as_reversed_hex_array(value: str) -> cg.RawExpression:
     return _hex_array_expression(value, reverse=True)
+
+
+def uuid_constant(value: str) -> cg.RawExpression:
+    """Constant ESPBTUUID expression for a validated bt_uuid string."""
+    if len(value) == len(BT_UUID128_FORMAT):
+        wire = ", ".join(_hex_bytes(value, reverse=True))
+        return cg.RawExpression(
+            f"ble_device_base::ESPBTUUID::from_raw(std::array<uint8_t, 16>{{{wire}}}.data())"
+        )
+    width = 16 if len(value) == len(BT_UUID16_FORMAT) else 32
+    return cg.RawExpression(
+        f"ble_device_base::ESPBTUUID::from_uint{width}({as_hex(value)})"
+    )
 
 
 def add_service_uuid(var: cg.MockObj, service_uuid: str) -> None:
