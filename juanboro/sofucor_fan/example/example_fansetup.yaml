@@ -26,9 +26,9 @@ remote_receiver:
       then:
         - lambda: |-
             switch (x.address) {
-              case 0x1efa: id(sufocor_fan_decode_F1CE).execute(x.command); break;
-              case 0xcee5: id(sufocor_fan_decode_DEAD).execute(x.command); break;
-              case 0xf6fd: id(sufocor_fan_decode_0ACE).execute(x.command); break;
+              case 0xf1ce: id(sufocor_fan_decode_F1CE).execute(x.command); break;
+              case 0xdead: id(sufocor_fan_decode_DEAD).execute(x.command); break;
+              case 0x0ace: id(sufocor_fan_decode_0ACE).execute(x.command); break;
             }
     # uncomment to obtain fan ids...
     # dump: all
