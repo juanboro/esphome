@@ -1,0 +1,247 @@
+# consider making this a component in the future
+# global to keep track if we are receving a state, we won't re-transmit it and vice-versa
+globals:
+  - id: fan_updating_$address
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+# create a reset fan button
+button:
+  - platform: template
+    name: "$room Reset Fan"
+    on_press:
+      then:
+        - script.execute: {id: send_sufocor_cmd_$address, command: 0x40}  # all off
+
+# on/off switch for fan light power
+switch:
+  - platform: template
+    name: "$room Fan Light Power"
+    id: sofucor_fan_${address}_light_power
+    turn_on_action:
+      - logger.log:
+          level: INFO
+          format: "Fan light power set state on ($address)"
+      - script.execute: {id: set_sofucor_state_$address, update_light: true}
+    turn_off_action:
+      - logger.log:
+          level: INFO
+          format: "Fan light power set state off ($address)"
+      - script.execute: {id: set_sofucor_state_$address, update_light: true}
+    optimistic: true
+
+# create the fan template
+fan:
+  - platform: template
+    name: "$room Fan"
+    id: sofucor_fan_${address}
+    has_direction: true
+    has_oscillating: true
+    speed_count: 6
+    on_state:
+      - logger.log:
+          level: INFO
+          format: "Fan platform setting state ($address)"
+      - script.execute: {id: set_sofucor_state_$address, update_light: false}
+
+script:
+  - id: set_sofucor_state_$address
+    parameters:
+      update_light: bool
+    then:
+      - if:
+          condition:
+            lambda: "return id(fan_updating_$address);"
+          then:
+            - logger.log:
+                level: INFO
+                format: "BLOCK Updating state for $address (command rx in progress)"
+          else:
+            - globals.set: {id: fan_updating_$address, value: 'true'}
+            - delay: 150ms  # pause for state
+            - if:
+                condition:
+                  lambda: "return update_light;"
+                then:
+                  - if:
+                      condition:
+                        lambda: "return id(sofucor_fan_${address}_light_power).state;"
+                      then:
+                        - logger.log:
+                            level: INFO
+                            format: "Updating state for $address - light ON (toggle)"
+                        - script.execute: {id: send_sufocor_cmd_$address, command: 0xC0}  # light ON/off
+                      else:
+                        - logger.log:
+                            level: INFO
+                            format: "Updating state for $address - all off"
+                        - script.execute: {id: send_sufocor_cmd_$address, command: 0x40}  # all off
+                  - delay: 150ms  # pause for tx
+            - if:
+                condition:
+                  lambda: "return id(sofucor_fan_${address}).state;"
+                then:
+                  - if:
+                      condition:
+                        lambda: "return id(sofucor_fan_${address})->direction==FanDirection::FORWARD;"
+                      then:
+                        - logger.log:
+                            level: INFO
+                            format: "Updating state for $address - fan direction forward"
+                        - script.execute: {id: send_sufocor_cmd_$address, command: 0xA0}  # fan direction forward
+                      else:
+                        - logger.log:
+                            level: INFO
+                            format: "Updating state for $address - fan direction reverse"
+                        - script.execute: {id: send_sufocor_cmd_$address, command: 0x20}  # fan direction reverse
+                  - delay: 150ms  # pause for tx
+                  - lambda: |-
+                      switch(id(sofucor_fan_${address})->speed) {
+                        case 1:
+                          id(send_sufocor_cmd_$address).execute(0x10); // speed 1
+                          break;
+                        case 2:
+                          id(send_sufocor_cmd_$address).execute(0x90); // speed 2
+                          break;
+                        case 3:
+                          id(send_sufocor_cmd_$address).execute(0x48); // speed 3
+                          break;
+                        case 4:
+                          id(send_sufocor_cmd_$address).execute(0xC8); // speed 4
+                          break;
+                        case 5:
+                          id(send_sufocor_cmd_$address).execute(0x88); // speed 5
+                          break;
+                        case 6:
+                          id(send_sufocor_cmd_$address).execute(0x60); // speed 6
+                          break;
+                        default:
+                          id(send_sufocor_cmd_$address).execute(0x08); // fan OFF
+                          break;
+                      }
+                else:
+                  - script.execute: {id: send_sufocor_cmd_$address, command: 0x08}  # fan OFF
+            - delay: 250ms
+            - globals.set: {id: fan_updating_$address, value: 'false'}
+  - id: send_sufocor_cmd_$address
+    parameters:
+      command: int
+    then:
+      - logger.log:
+          level: INFO
+          format: "Sofucor Fan: Sending command 0x%02X to address 0x$address"
+          args: [command]
+      - if:
+          condition:
+            lambda: "return id(uptime_sensor).state>60;"
+          then:
+            - logger.log:
+                level: INFO
+                format: "Clear to send: %f"
+                args: [id(uptime_sensor).state]
+            - remote_transmitter.transmit_sofucor:
+                transmitter_id: $transmitid
+                # prettier-ignore
+                command: !lambda return command;
+                address: 0x$address
+                repeat:
+                  times: 3
+                  wait_time: 10ms
+          else:
+            # when this powers up it should only be passively watching the state, not trying to set it
+            # after power outage - other processes can figure out how to set initial state.
+            - logger.log:
+                level: INFO
+                format: "BLOCK send state for $address (device restart in progress)  %f/60s"
+                args: [id(uptime_sensor).state]
+
+  - id: sufocor_fan_decode_$address
+    mode: single
+    parameters:
+      command: int
+    then:
+      - if:
+          condition:
+            lambda: "return !id(fan_updating_$address);"
+          then:
+            - globals.set:
+                id: fan_updating_$address
+                value: 'true'
+            - lambda: |-
+                switch (command) {
+                  case 0x40:
+                      // All Off - set but avoid triggerering actions
+                      id(sofucor_fan_${address})->state=false;
+                      id(sofucor_fan_${address})_light_power->publish_state(false);
+                      break;
+                  case 0xC0:
+                      // Light On/Off
+                      id(sofucor_fan_${address}_light_power).toggle();
+                      break;
+                  case 0x10:
+                      // Speed 1
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->speed=1;
+                      break;
+                  case 0x90:
+                      // Speed 2
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->speed=2;
+                      break;
+                  case 0x48:
+                      // Speed 3
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->speed=3;
+                      break;
+                  case 0xC8:
+                      // Speed 4
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->speed=4;
+                      break;
+                  case 0x88:
+                      // Speed 5
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->speed=5;
+                      break;
+                  case 0x60:
+                      // Speed 6
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->speed=6;
+                      break;
+                  case 0x08:
+                      // Fan OFF
+                      id(sofucor_fan_${address})->state=false;
+                      break;
+                  case 0x28:
+                      // 1 Hour Timer
+                      break;
+                  case 0xA8:
+                      // 4 Hour Timer
+                      break;
+                  case 0xFF:
+                      // 8 Hour Timer
+                      break;
+                  case 0xA0:
+                      // Fan Forward
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->direction=FanDirection::FORWARD;
+                      break;
+                  case 0x98:
+                      // Fan Oscillate
+                      // tbd
+                      break;
+                  case 0x20:
+                      // Fan Reverse
+                      id(sofucor_fan_${address})->state=true;
+                      id(sofucor_fan_${address})->direction=FanDirection::REVERSE;
+                      break;
+                  default:
+                      // Unknown Command
+                      break;
+                }
+                id(sofucor_fan_${address})->publish_state();
+            - delay: 250ms
+            - globals.set:
+                id: fan_updating_$address
+                value: 'false'

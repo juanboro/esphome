@@ -1,0 +1,34 @@
+packages:
+  office_fan: !include {file: sofucor_fan.yaml, vars: {transmitid: mycc1101_rf_transmitter, address: F1CE, room: Office}}
+  livingroom_fan: !include {file: sofucor_fan.yaml, vars: {transmitid: mycc1101_rf_transmitter, address: DEAD, room: Living Room}}
+  porch_fan: !include {file: sofucor_fan.yaml, vars: {transmitid: mycc1101_rf_transmitter, address: 0ACE, room: Porch Room}}
+
+esphome:
+  name: esp32-example-fan
+  friendly_name: Fan example
+
+esp32:
+  board: esp32dev
+
+logger:
+  level: INFO
+
+wifi:
+  ssid: !secret wifi_name
+  password: !secret wifi_pass
+
+api:
+
+remote_receiver:
+  - id: !extend mycc1101_rf_receiver
+
+    on_sofucor:
+      then:
+        - lambda: |-
+            switch (x.address) {
+              case 0x1efa: id(sufocor_fan_decode_F1CE).execute(x.command); break;
+              case 0xcee5: id(sufocor_fan_decode_DEAD).execute(x.command); break;
+              case 0xf6fd: id(sufocor_fan_decode_0ACE).execute(x.command); break;
+            }
+    # uncomment to obtain fan ids...
+    # dump: all
